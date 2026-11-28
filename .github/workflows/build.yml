@@ -1,0 +1,202 @@
+name: PCL-Rust Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  checks:
+    name: Code checks
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential curl wget file pkg-config \
+            libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Run Rust tests
+        run: cargo test --workspace
+
+      - name: Check frontend types
+        run: pnpm run type-check
+
+      - name: Build frontend
+        run: pnpm run build
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: checks
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x86_64
+            os: ubuntu-24.04
+            bundles: deb,appimage
+            artifact: linux-x86_64
+
+          - label: Linux ARM64
+            os: ubuntu-24.04-arm
+            bundles: deb,appimage
+            artifact: linux-aarch64
+
+          - label: Windows x64
+            os: windows-latest
+            bundles: nsis,msi
+            artifact: windows-x64
+
+          - label: macOS Apple Silicon
+            os: macos-15
+            bundles: dmg
+            artifact: macos-aarch64
+
+          - label: macOS Intel
+            os: macos-15-intel
+            bundles: dmg
+            artifact: macos-x86_64
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential curl wget file pkg-config \
+            libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Tauri application
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          args: --bundles ${{ matrix.bundles }}
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: bash scripts/make-checksums.sh target/release/bundle
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pcl-rust-${{ matrix.artifact }}
+          path: |
+            target/release/bundle/**/*.deb
+            target/release/bundle/**/*.AppImage
+            target/release/bundle/**/*.msi
+            target/release/bundle/**/*.exe
+            target/release/bundle/**/*.dmg
+            target/release/bundle/SHA256SUMS.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+  release:
+    name: Create draft GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect release files and checksums
+        shell: bash
+        run: |
+          mkdir -p out
+          find artifacts -type f \
+            \( -name '*.deb' -o -name '*.AppImage' -o -name '*.msi' \
+               -o -name '*.exe' -o -name '*.dmg' \) \
+            -exec cp {} out/ \;
+
+          cd out
+          if compgen -G '*' > /dev/null; then
+            sha256sum * > SHA256SUMS.txt
+          fi
+          cat SHA256SUMS.txt 2>/dev/null || true
+
+      - name: Publish draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: out/*
+          generate_release_notes: true
+          body: |
+            PCL-Rust 鑷姩鏋勫缓浜х墿銆�
+
+            娉ㄦ剰锛�
+            - Windows/macOS/Linux 瀹夎鍖呯敱瀵瑰簲骞冲彴鐨� GitHub Actions runner 鏋勫缓銆�
+            - 褰撳墠浜х墿鍙兘灏氭湭绛惧悕鎴栧畬鎴� macOS 鍏瘉銆�
+            - 鍙戝竷鍓嶈鍦ㄧ洰鏍囩郴缁熷疄鏈洪獙璇佸畨瑁呫€佸惎鍔ㄣ€佺櫥褰曞拰娓告垙鍚姩銆�
+            - 宸茬煡闄愬埗璇锋煡鐪嬩粨搴撲腑鐨� docs/KNOWN_LIMITATIONS.md銆�
